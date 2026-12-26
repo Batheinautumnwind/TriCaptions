@@ -17,7 +17,10 @@ div.prompt.wide.stableHeight[role=dialog] "Settings" … div.tabs[role=tablist] 
 div.settings[role=tabpanel] "App" { display: flex; flex-direction: column; flex: 1 0 0px; gap: 27px; overflow: auto; padding: 9px }
 div.settings[role=tabpanel] "App" › div.rail-section:nth(1) { display: flex; flex-direction: column; flex: 0 0 auto; gap: 18px }
 div.settings[role=tabpanel] "App" › div.rail-section:nth(1) › h2.kicker "Interface language" { font-size: 24.75px; font-weight: 600; line-height: 1; letter-spacing: 2.97px; text-transform: uppercase; color: #8b93a1; flex: 0 0 auto; margin: 0px }
-div.settings[role=tabpanel] "App" › div.rail-section:nth(1) › div.locale-cards[role=group] "Interface language" { display: grid; gap: 18px }
+div.settings[role=tabpanel] "App" › div.rail-section:nth(1) › div.locale-cards[role=group] "Interface language" { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 324px), 1fr)); gap: 18px }
+div.settings[role=tabpanel] "App" … div.locale-cards[role=group] "Interface language" › button.lang.ui-card "ZH 简体中文" { text-align: left; display: flex; align-items: center; gap: 18px; padding: 27px; border: 1px solid #262b33; border-radius: 4px; background-color: #111419 }
+div.settings[role=tabpanel] "App" … button.lang.ui-card "ZH 简体中文" › span.lang-code { font-family: "IBM Plex Mono", ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 27px; font-weight: 500; line-height: 1; color: #8b93a1; display: block }
+div.settings[role=tabpanel] "App" … button.lang.ui-card "ZH 简体中文" › span.lang-name { font-size: 29.25px; font-weight: 500; line-height: 1; color: #c3c9d2; display: block }
 div.settings[role=tabpanel] "App" … div.locale-cards[role=group] "Interface language" › button.lang.ui-card "EN English" { text-align: left; display: flex; align-items: center; gap: 18px; padding: 27px; border: 1px solid rgba(90, 209, 160, 0.4); border-radius: 4px; background-color: rgba(90, 209, 160, 0.08) }
 div.settings[role=tabpanel] "App" … button.lang.ui-card "EN English" › span.lang-code { font-family: "IBM Plex Mono", ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 27px; font-weight: 600; line-height: 1; color: #7fdcb6; display: block }
 div.settings[role=tabpanel] "App" … button.lang.ui-card "EN English" › span.lang-name { font-size: 29.25px; font-weight: 600; line-height: 1; display: block }

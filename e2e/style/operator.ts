@@ -12,6 +12,7 @@ import { fr } from '../../src/lib/i18n/fr';
 import type { HistoryListing } from '../../src/lib/history';
 import type { AudioLevel, Caption, StatusUpdate } from '../../src/lib/types';
 import { FakeCore } from './fakeCore';
+import { WHISPER_SETUP } from '../../src/lib/testing/whisperSetup';
 
 const CATALOGS = { en, fr, de } as const;
 export type Locale = keyof typeof CATALOGS;
@@ -182,12 +183,12 @@ const DIALOG = ':has(> [role="dialog"])';
 
 // ---- The states -------------------------------------------------------------------------
 // The idle window once per engine choice that changes its layout, a running session, and each
-// settings tab. Subtitles have two layouts: local Whisper (the first-run engine, with its
+// settings tab. Subtitles have two layouts: local Whisper (with its
 // model list and spoken-language choice) and a cloud engine (a key panel and an auto-detect
 // note). The cloud translation engines share one layout, as do Voxtral and Gemini Transcribe.
 
 const STATES = {
-	/** First run: subtitles with local Whisper, no model downloaded yet. */
+	/** Local setup: subtitles with Whisper, no model downloaded yet. */
 	'idle-whisper': {
 		prepare(core) {
 			core.handle('whisper_models', () => [
@@ -215,9 +216,7 @@ const STATES = {
 	'idle-translation': {
 		async reach(app) {
 			await press(app.page, 'button', startsWith(app.t.rail.translate.title));
-			await expect(
-				app.page.getByRole('button', { name: startsWith(app.t.provider.vendor.gemini) })
-			).toHaveAttribute('aria-pressed', 'true');
+			await chooseEngine(app, app.t.provider.vendor.gemini);
 		}
 	},
 	/** Translation of both sources into two languages: the cost row's longest action, the
@@ -246,7 +245,7 @@ const STATES = {
 		},
 		async reach(app) {
 			const { page, core, t } = app;
-			await press(page, 'button', startsWith(t.rail.translate.title));
+			await STATES['idle-translation'].reach(app);
 			await press(page, 'button', t.source.both);
 			await press(page, 'button', t.preflight.start.translate);
 			// The first start with a cloud provider asks before any audio goes to it.
@@ -411,7 +410,12 @@ export async function openOperator(
 		...settings
 	}: { state: StateName; scale: Scale } & Omit<WindowSettings, 'prepare' | 'stored' | 'now'>
 ): Promise<Operator> {
-	const app = await openWindow(page, { ...settings, prepare: (STATES[state] as State).prepare });
+	// The upstream comparison scenes start in Whisper mode, independently of fresh installs.
+	const app = await openWindow(page, {
+		...settings,
+		stored: { 'session.options': JSON.stringify(WHISPER_SETUP), 'overlay.showOriginal': 'false' },
+		prepare: (STATES[state] as State).prepare
+	});
 	await expect(page.getByRole('button', { name: app.t.preflight.start.subtitles })).toBeVisible();
 	await STATES[state].reach(app);
 	await settle(app);

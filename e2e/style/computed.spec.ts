@@ -30,7 +30,12 @@ const CORNERS: { locale: Locale; scale: Scale; theme?: Theme }[] = [
 	{ locale: 'en', scale: 1, theme: 'light' }
 ];
 
-test.use({ viewport: DEFAULT_WINDOW });
+// These snapshots describe Windows labels even when run in Chrome on macOS.
+test.use({
+	viewport: DEFAULT_WINDOW,
+	userAgent:
+		'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/140.0.0.0 Safari/537.36'
+});
 
 for (const { locale, scale, theme } of CORNERS) {
 	const percent = Math.round(scale * 100);

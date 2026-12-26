@@ -18,8 +18,10 @@ for (const original of [false, true]) {
 	test(`four rows each show a caption in the default strip${original ? ' with the original on' : ''}`, async ({
 		page
 	}) => {
-		if (original)
-			await page.addInitScript(() => localStorage.setItem('overlay.showOriginal', 'true'));
+		await page.addInitScript(
+			(enabled) => localStorage.setItem('overlay.showOriginal', String(enabled)),
+			original
+		);
 		await page.goto('/overlay/?language=bilingual-both');
 		await expect
 			.poll(async () => (await rowTexts(page)).filter((text) => text.trim()).length)
@@ -40,7 +42,7 @@ for (const height of [160, 480]) {
 	test(`each speaker’s two languages are held together at ${height} px`, async ({ page }) => {
 		await page.setViewportSize({ width: 1280, height });
 		await page.goto('/overlay/?language=bilingual-both');
-		await expect(page.locator('.captions .name')).toHaveText(['Remote', 'Room']);
+		await expect(page.locator('.captions .name')).toHaveText(['远端', '现场']);
 		const gaps = () =>
 			page.locator('.captions .row').evaluateAll((rows) => {
 				const boxes = rows.map((row) => row.getBoundingClientRect());
