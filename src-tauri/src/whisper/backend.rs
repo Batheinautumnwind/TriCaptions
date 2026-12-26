@@ -1,0 +1,923 @@
+//! Where a session's windows are decoded: the model in this process (on the processor, or on a
+//! Mac's graphics processor through Metal) or in the Vulkan helper, and the fallback from the
+//! helper to the processor.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, ensure};
+use serde::Serialize;
+use tauri::{AppHandle, Manager};
+use tokio_util::sync::CancellationToken;
+use whisper_rs::{WhisperContext, WhisperContextParameters, WhisperState};
+
+use super::engine::{self, RawSegment};
+use super::models::{self, ModelId, ModelLease, ModelManager, Stamp};
+use super::{cpu, helper, vad};
+use crate::sync::lock;
+
+/// How long an unused local model stays loaded between sessions before freeing its memory.
+pub const IDLE_UNLOAD: Duration = Duration::from_secs(180);
+const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+
+pub struct LoadedModel {
+    id: ModelId,
+    /// Whether this model was loaded with GPU acceleration (`Metal` or `whisper-vulkan`).
+    graphics: bool,
+    /// File length + mtime at load time, so an edited or replaced model file misses the cache.
+    stamp: Stamp,
+    /// Where windows are decoded, one at a time across sources. With Both sources, two
+    /// concurrent passes would each start a full set of ggml workers, which spin while they
+    /// wait and leave capture and the interface fighting for what is left; taking turns
+    /// finishes both sooner. The graphics processor helper takes one window at a time anyway.
+    inference: Mutex<Backend>,
+    pub(super) vad: Option<vad::Vad>,
+    /// Held while a session is active so Settings cannot remove or re-download the file;
+    /// released while parked in [`ModelCache`] between sessions.
+    lease: Mutex<Option<ModelLease>>,
+    /// Where `inference` decodes, kept apart from it so that saying so never waits for a
+    /// window: a second source starts on the model while the first is decoding with it.
+    engine: Mutex<Engine>,
+    /// Set when the model moves to the processor mid-session, until the sources have said so.
+    pub(super) engine_changed: AtomicBool,
+}
+
+/// Where a session's windows are decoded, reported on `whisper-engine` as each source starts
+/// and again if the graphics processor fails, so the operator can see it rather than find it in
+/// a log the installed app does not write.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Engine {
+    /// `cpu`, `metal` or `vulkan`.
+    pub backend: &'static str,
+    /// The graphics processor, as its driver names it: with `vulkan` only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// Why the graphics processor the operator left switched on is not in use: technical text
+    /// from the driver or the helper, shown as it is under the interface's own sentence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_failure: Option<String>,
+}
+
+/// The longest failure shown: the cause comes first, and what follows it is detail.
+const MAX_FAILURE_CHARS: usize = 300;
+
+fn failure_text(error: &anyhow::Error) -> String {
+    format!("{error:#}")
+        .chars()
+        .take(MAX_FAILURE_CHARS)
+        .collect()
+}
+
+enum Backend {
+    /// whisper.cpp in this process: on the processor, or on a Mac's graphics processor (Metal).
+    InProcess {
+        context: WhisperContext,
+        device: &'static str,
+    },
+    /// The Vulkan helper, on the graphics processor it chose.
+    Helper(Box<helper::Worker>),
+    /// The Cohere helper, on the processor: a Cohere model's only engine, so it has no fallback.
+    /// `program` is kept to start it again, once for each window it fails on.
+    Cohere {
+        worker: Box<helper::Worker>,
+        program: PathBuf,
+    },
+    #[cfg(test)]
+    Dummy,
+}
+
+impl Backend {
+    /// What `whisper-engine` says of this backend.
+    fn engine(&self, gpu_failure: Option<String>) -> Engine {
+        let (backend, device) = match self {
+            Self::InProcess { device, .. } => (*device, None),
+            Self::Helper(worker) => ("vulkan", Some(worker.device.clone())),
+            Self::Cohere { .. } => ("cpu", None),
+            #[cfg(test)]
+            Self::Dummy => ("cpu", None),
+        };
+        Engine {
+            backend,
+            device,
+            gpu_failure,
+        }
+    }
+}
+
+/// Keeps the last loaded Whisper/Cohere model warm for [`IDLE_UNLOAD`] between sessions so
+/// Stop then Start (or a subsequent fallback) is immediate, then drops it when idle or on exit.
+#[derive(Clone, Default)]
+pub struct ModelCache(Arc<ModelCacheInner>);
+
+#[derive(Default)]
+struct ModelCacheInner {
+    slot: Mutex<Option<CachedModel>>,
+    sweeper_started: Mutex<bool>,
+}
+
+struct CachedModel {
+    model: Arc<LoadedModel>,
+    parked_at: Instant,
+}
+
+impl ModelCache {
+    /// Returns a warm matching model if one is parked and still healthy; otherwise drops any
+    /// older non-matching cached model so its memory is freed before loading the next one.
+    pub fn take_matching(
+        &self,
+        id: ModelId,
+        graphics: bool,
+        stamp: Stamp,
+    ) -> Option<Arc<LoadedModel>> {
+        let cached = self.take()?;
+        // A non-matching or degraded model is dropped here, before the next load.
+        cached
+            .model
+            .can_reuse(id, graphics, stamp)
+            .then_some(cached.model)
+    }
+
+    /// Parks `model` for reuse up to [`IDLE_UNLOAD`], releasing its file lease so Settings
+    /// does not report it as in use while idle. Models whose GPU helper failed are not kept.
+    ///
+    /// The lease goes only once the model is in the slot: `ModelManager` evicts after it has
+    /// found no lease, so a file is never removed or replaced under a model about to be parked.
+    /// May end a helper process, so not for an async worker.
+    pub fn park(&self, model: Arc<LoadedModel>) {
+        if !model.is_healthy_for_cache() {
+            return;
+        }
+        let displaced = {
+            let mut slot = lock(&self.0.slot);
+            let displaced = slot.take();
+            let parked = slot.insert(CachedModel {
+                model,
+                parked_at: Instant::now(),
+            });
+            parked.model.release_lease();
+            displaced
+        };
+        drop(displaced);
+        self.ensure_sweeper();
+    }
+
+    /// Drops any cached copy of `id`, before its file is removed or replaced; the caller is
+    /// `ModelManager`, once no new copy can be parked. Not for an async worker, as [`Self::park`].
+    pub fn evict(&self, id: ModelId) {
+        self.drop_if(|cached| cached.model.id == id);
+    }
+
+    /// Unconditionally drops any parked model (on application exit, before Metal teardown).
+    pub fn clear(&self) {
+        self.drop_if(|_| true);
+    }
+
+    fn sweep_at(&self, now: Instant) {
+        if self.drop_if(|c| now.saturating_duration_since(c.parked_at) >= IDLE_UNLOAD) {
+            tracing::info!("released idle local transcription model");
+        }
+    }
+
+    fn take(&self) -> Option<CachedModel> {
+        lock(&self.0.slot).take()
+    }
+
+    /// Drop the parked model when `test` says so; whether it was. Dropped outside the lock:
+    /// ending a helper, or Metal's teardown, can take a while.
+    fn drop_if(&self, test: impl FnOnce(&CachedModel) -> bool) -> bool {
+        let dropped = {
+            let mut slot = lock(&self.0.slot);
+            if slot.as_ref().is_some_and(test) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        dropped.is_some()
+    }
+
+    fn ensure_sweeper(&self) {
+        let mut started = lock(&self.0.sweeper_started);
+        if *started || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        *started = true;
+        let weak = Arc::downgrade(&self.0);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(SWEEP_INTERVAL).await;
+                let Some(inner) = weak.upgrade() else {
+                    return;
+                };
+                let sweep = move || ModelCache(inner).sweep_at(Instant::now());
+                let _ = tokio::task::spawn_blocking(sweep).await;
+            }
+        });
+    }
+}
+
+/// Where a session asks for its model to run.
+pub(super) struct Placement<'a> {
+    /// Metal, in this process (macOS).
+    pub(super) metal: bool,
+    /// The Vulkan helper to try first (Windows and Linux).
+    pub(super) helper: Option<&'a Path>,
+    /// Let the helper choose a software renderer: the tests' only graphics processor.
+    pub(super) allow_software: bool,
+    /// The session's discard token: ends a load that hangs in the helper, rather than holding
+    /// the session's start (and its lifecycle lock) for the helper's whole timeout.
+    pub(super) abort: &'a CancellationToken,
+}
+
+/// Load `id` for a session. `graphics` is the operator's choice to use the graphics processor
+/// where there is one; `abort`, the session's discard token, ends a load stuck in the helper.
+pub fn load(
+    app: &AppHandle,
+    id: ModelId,
+    graphics: bool,
+    abort: &CancellationToken,
+) -> Result<Arc<LoadedModel>> {
+    let lease = app
+        .state::<ModelManager>()
+        .lease(&models::directory(app)?, id)?;
+    let helper = if id.is_cohere() {
+        None
+    } else {
+        graphics.then(helper::helper_path).flatten()
+    };
+    let metal = !id.is_cohere() && graphics && cfg!(target_os = "macos");
+    let effective_graphics = metal || helper.is_some();
+    let stamp = lease.stamp()?;
+    if let Some(cache) = app.try_state::<ModelCache>()
+        && let Some(cached) = cache.take_matching(id, effective_graphics, stamp)
+    {
+        cached.attach_lease(lease);
+        tracing::info!(device = %cached.device(), "reusing cached local transcription model");
+        return Ok(cached);
+    }
+    if id.is_cohere() {
+        let program = helper::cohere_helper_path()
+            .context("The Cohere helper (transcribe-helper) is not installed beside the app")?;
+        return load_cohere(lease, vad_path(app).as_deref(), &program, abort);
+    }
+    load_lease(
+        lease,
+        vad_path(app).as_deref(),
+        &Placement {
+            metal,
+            helper: helper.as_deref(),
+            allow_software: false,
+            abort,
+        },
+    )
+}
+
+/// The bundled speech-detection model, where the installer put it.
+fn vad_path(app: &AppHandle) -> Option<PathBuf> {
+    app.path()
+        .resolve(vad::RESOURCE, tauri::path::BaseDirectory::Resource)
+        .ok()
+}
+
+pub(super) fn load_lease(
+    lease: ModelLease,
+    vad: Option<&Path>,
+    placement: &Placement<'_>,
+) -> Result<Arc<LoadedModel>> {
+    // First native call of a session: refuse here, not with an illegal instruction inside it.
+    // Speech detection and the fallback run on this processor even when the helper decodes.
+    cpu::ensure_supported()?;
+    let mut gpu_failure = None;
+    let helper = placement.helper.and_then(|program| {
+        // The helper checks the file against the pinned digest before it loads it: once it
+        // has, a fallback to the processor later in the session need not hash it again.
+        let before = lease.stamp().ok();
+        helper::Worker::start(program, &lease, placement.allow_software, placement.abort)
+            .inspect(|_| {
+                if let Some(before) = before {
+                    lease.verified(before);
+                }
+            })
+            .inspect_err(|error| {
+                tracing::info!("Whisper stays on the processor: {error:#}");
+                gpu_failure = Some(failure_text(error));
+            })
+            .ok()
+    });
+    ensure!(
+        !placement.abort.is_cancelled(),
+        "Model loading was cancelled"
+    );
+    let backend = match helper {
+        Some(worker) => Backend::Helper(Box::new(worker)),
+        None => in_process(&lease, placement.metal)?,
+    };
+    let stamp = lease.stamp()?;
+    let id = lease.id();
+    let model = LoadedModel {
+        id,
+        graphics: placement.metal || placement.helper.is_some(),
+        stamp,
+        engine: Mutex::new(backend.engine(gpu_failure)),
+        inference: Mutex::new(backend),
+        vad: vad.and_then(vad::Vad::load),
+        lease: Mutex::new(Some(lease)),
+        engine_changed: AtomicBool::new(false),
+    };
+    tracing::info!(device = %model.device(), "Whisper model loaded");
+    Ok(Arc::new(model))
+}
+
+/// A Cohere model, in the Cohere helper `program`: on the processor, whatever the graphics
+/// setting, since the helper is built without a graphics backend. Its ggml is built for the same
+/// instruction sets as Whisper's, so the same processor check comes first.
+pub(super) fn load_cohere(
+    lease: ModelLease,
+    vad: Option<&Path>,
+    program: &Path,
+    abort: &CancellationToken,
+) -> Result<Arc<LoadedModel>> {
+    cpu::ensure_supported()?;
+    ensure!(lease.id().is_cohere(), "Not a Cohere model");
+    let worker = helper::Worker::start_on_processor(program, &lease, abort)?;
+    ensure!(!abort.is_cancelled(), "Model loading was cancelled");
+    let stamp = lease.stamp()?;
+    let id = lease.id();
+    let backend = Backend::Cohere {
+        worker: Box::new(worker),
+        program: program.to_owned(),
+    };
+    let model = LoadedModel {
+        id,
+        graphics: false,
+        stamp,
+        engine: Mutex::new(backend.engine(None)),
+        inference: Mutex::new(backend),
+        vad: vad.and_then(vad::Vad::load),
+        lease: Mutex::new(Some(lease)),
+        engine_changed: AtomicBool::new(false),
+    };
+    tracing::info!("Cohere model loaded in its helper");
+    Ok(Arc::new(model))
+}
+
+/// The leased model in this process, with Metal when `metal`.
+fn in_process(lease: &ModelLease, metal: bool) -> Result<Backend> {
+    // Route whisper.cpp and ggml logs through `tracing` instead of raw stderr (which fills a
+    // Linux desktop session's journal with progress lines). Safe to call more than once.
+    whisper_rs::install_logging_hooks();
+    // Read through Rust's Unicode-aware filesystem API (Windows usernames may contain
+    // non-ASCII characters), then pass the exact verified bytes to the native loader.
+    let bytes = lease.read_verified()?;
+    let mut params = WhisperContextParameters::default();
+    params.use_gpu(metal);
+    if metal {
+        // Attention computed in one pass, as whisper.cpp's own tools do on a graphics processor.
+        params.flash_attn(true);
+    }
+    let context = WhisperContext::new_from_buffer_with_params(&bytes, params)
+        .context("Could not load Whisper model")?;
+    Ok(Backend::InProcess {
+        context,
+        device: if metal { "metal" } else { "cpu" },
+    })
+}
+
+/// What one window decoded to: its segments, and the language whisper.cpp decoded it in.
+pub(super) struct Decoded {
+    pub(super) segments: Vec<RawSegment>,
+    pub(super) language: i32,
+}
+
+impl LoadedModel {
+    /// A model that decodes nothing, for the session's tests.
+    #[cfg(test)]
+    pub fn dummy(id: ModelId, lease: Option<ModelLease>) -> Arc<Self> {
+        Arc::new(Self {
+            id,
+            graphics: false,
+            stamp: Stamp::default(),
+            engine: Mutex::new(Backend::Dummy.engine(None)),
+            inference: Mutex::new(Backend::Dummy),
+            vad: None,
+            lease: Mutex::new(lease),
+            engine_changed: AtomicBool::new(false),
+        })
+    }
+
+    pub fn id(&self) -> ModelId {
+        self.id
+    }
+
+    fn release_lease(&self) {
+        *lock(&self.lease) = None;
+    }
+
+    fn attach_lease(&self, lease: ModelLease) {
+        *lock(&self.lease) = Some(lease);
+        self.engine_changed.store(false, Ordering::Relaxed);
+    }
+
+    fn is_healthy_for_cache(&self) -> bool {
+        if lock(&self.engine).gpu_failure.is_some() {
+            return false;
+        }
+        match &mut *lock(&self.inference) {
+            Backend::InProcess { .. } => true,
+            Backend::Helper(worker) | Backend::Cohere { worker, .. } => worker.is_alive(),
+            #[cfg(test)]
+            Backend::Dummy => true,
+        }
+    }
+
+    fn can_reuse(&self, id: ModelId, graphics: bool, stamp: Stamp) -> bool {
+        self.id == id
+            && self.graphics == graphics
+            && self.stamp == stamp
+            && self.is_healthy_for_cache()
+    }
+
+    /// Where the model runs now: `cpu`, `metal`, or the graphics processor the helper chose.
+    pub fn device(&self) -> String {
+        match &*lock(&self.inference) {
+            Backend::InProcess { device, .. } => (*device).to_owned(),
+            Backend::Helper(worker) => format!("vulkan: {}", worker.device),
+            Backend::Cohere { .. } => "cpu: cohere helper".to_owned(),
+            #[cfg(test)]
+            Backend::Dummy => "test".to_owned(),
+        }
+    }
+
+    /// Where the windows are decoded now, and why not on the graphics processor if it failed.
+    /// Never waits for a window being decoded, so an async worker may ask.
+    pub fn engine(&self) -> Engine {
+        lock(&self.engine).clone()
+    }
+
+    pub(super) fn text_context(&self) -> i32 {
+        match &*lock(&self.inference) {
+            Backend::InProcess { context, .. } => context.n_text_ctx(),
+            Backend::Helper(worker) => worker.text_context,
+            // No prompt: Cohere takes neither a context nor a vocabulary.
+            Backend::Cohere { .. } => 0,
+            #[cfg(test)]
+            Backend::Dummy => 0,
+        }
+    }
+
+    pub(super) fn tokenize(&self, text: &str) -> Option<Vec<i32>> {
+        match &mut *lock(&self.inference) {
+            // Every token stands for at least one byte, so the text's length is room enough:
+            // whisper-rs mishandles whisper.cpp's "needs more room" answer, so it must never
+            // get one.
+            Backend::InProcess { context, .. } => context.tokenize(text, text.len() + 1).ok(),
+            Backend::Helper(worker) => worker.tokenize(text),
+            Backend::Cohere { .. } => None,
+            #[cfg(test)]
+            Backend::Dummy => None,
+        }
+    }
+
+    /// The speech stretches of a window, joined; all of it without speech detection.
+    pub(super) fn speech(&self, samples: &[f32]) -> Option<vad::Speech> {
+        match &self.vad {
+            Some(vad) => vad.speech(samples),
+            None => Some(vad::Speech::whole(samples)),
+        }
+    }
+
+    /// Decode one window. `state` is the source's own whisper.cpp state, made on first use in
+    /// this process. `None` when the operator discarded the remaining audio meanwhile. A helper
+    /// that fails (one window failing twice, or the helper itself failing; see
+    /// `helper::Worker::decode`) is replaced, for the rest of the session, by the model on the
+    /// processor, and the window is decoded there.
+    pub(super) fn decode(
+        &self,
+        state: &mut Option<WhisperState>,
+        decode: &engine::Decode,
+        samples: &[f32],
+        abort: &CancellationToken,
+    ) -> Result<Option<Decoded>> {
+        let mut backend = lock(&self.inference);
+        if let Backend::Cohere { worker, program } = &mut *backend {
+            return self.decode_cohere(worker, program, decode, samples, abort);
+        }
+        if let Backend::Helper(worker) = &mut *backend {
+            match judge(worker.decode(decode, samples, abort), abort) {
+                HelperVerdict::Decoded((segments, language)) => {
+                    return Ok(Some(Decoded { segments, language }));
+                }
+                HelperVerdict::Discarded => return Ok(None),
+                HelperVerdict::FallBack(error) => {
+                    tracing::warn!(
+                        "Whisper's graphics processor failed; carrying on on the processor: {error:#}"
+                    );
+                    move_to_processor(
+                        &mut *backend,
+                        &error,
+                        &self.engine,
+                        &self.engine_changed,
+                        |backend| {
+                            if let Backend::Helper(worker) = backend {
+                                worker.end();
+                            }
+                        },
+                        || {
+                            let lease = lock(&self.lease);
+                            let lease = lease
+                                .as_ref()
+                                .context("Whisper has no active model lease")?;
+                            in_process(lease, false)
+                        },
+                    )?;
+                }
+            }
+        }
+        // After a move, the same window, decoded on the processor.
+        let Backend::InProcess { context, .. } = &*backend else {
+            anyhow::bail!("Whisper has no model to decode with");
+        };
+        let state = match state {
+            Some(state) => state,
+            None => state.insert(context.create_state()?),
+        };
+        let mut params = engine::params(decode);
+        // whisper-rs 0.16's closure helper has an incorrect user-data cast and leaks its
+        // allocation. Use the C callback with a borrowed, thread-safe token instead.
+        // SAFETY: full() is synchronous; abort outlives the entire call, and the callback
+        // only reads CancellationToken. No pointer escapes this invocation.
+        unsafe {
+            params.set_abort_callback(Some(abort_requested));
+            params.set_abort_callback_user_data(std::ptr::from_ref(abort).cast_mut().cast());
+        }
+        match state.full(params, samples) {
+            Ok(()) => Ok(Some(Decoded {
+                segments: engine::segments(state),
+                language: state.full_lang_id_from_state(),
+            })),
+            Err(_) if abort.is_cancelled() => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+impl LoadedModel {
+    /// One window through the Cohere helper. A helper that fails is started again once, and the
+    /// window decoded there: a fault in a native library should not end the source at once. A
+    /// second failure is the source's error, since a Cohere model has nowhere else to run.
+    fn decode_cohere(
+        &self,
+        worker: &mut Box<helper::Worker>,
+        program: &Path,
+        decode: &engine::Decode,
+        samples: &[f32],
+        abort: &CancellationToken,
+    ) -> Result<Option<Decoded>> {
+        let error = match judge(worker.decode(decode, samples, abort), abort) {
+            HelperVerdict::Decoded((segments, language)) => {
+                return Ok(Some(Decoded { segments, language }));
+            }
+            HelperVerdict::Discarded => return Ok(None),
+            HelperVerdict::FallBack(error) => error,
+        };
+        tracing::warn!("The Cohere helper failed; starting it again: {error:#}");
+        worker.end();
+        let fresh = {
+            let lease = lock(&self.lease);
+            let lease = lease
+                .as_ref()
+                .context("Whisper has no active model lease")?;
+            match helper::Worker::start_on_processor(program, lease, abort) {
+                Ok(fresh) => fresh,
+                Err(_) if abort.is_cancelled() => return Ok(None),
+                Err(again) => return Err(again.context(format!("{error:#}"))),
+            }
+        };
+        **worker = fresh;
+        match judge(worker.decode(decode, samples, abort), abort) {
+            HelperVerdict::Decoded((segments, language)) => {
+                Ok(Some(Decoded { segments, language }))
+            }
+            HelperVerdict::Discarded => Ok(None),
+            HelperVerdict::FallBack(again) => Err(again.context("The Cohere helper failed twice")),
+        }
+    }
+}
+
+/// What the helper's attempt at a window means for the session.
+#[derive(Debug)]
+enum HelperVerdict<T> {
+    /// Decoded: the session stays on the graphics processor.
+    Decoded(T),
+    /// The operator discarded the remaining audio meanwhile: no caption, and no move, since
+    /// the helper failed only because it was told to stop.
+    Discarded,
+    /// The helper failed: the session moves to the processor and decodes this window there.
+    FallBack(anyhow::Error),
+}
+
+fn judge<T>(attempt: Result<T>, abort: &CancellationToken) -> HelperVerdict<T> {
+    match attempt {
+        Ok(decoded) => HelperVerdict::Decoded(decoded),
+        Err(_) if abort.is_cancelled() => HelperVerdict::Discarded,
+        Err(error) => HelperVerdict::FallBack(error),
+    }
+}
+
+/// Replace a failed helper in `backend` with the model on the processor, in this order: the
+/// failure is recorded (so the operator learns why even if the processor cannot load either),
+/// the helper is ended (it holds its own copy of the model, and the graphics processor's
+/// memory, while the processor loads another), the processor model is loaded into its place,
+/// and only then does `engine` name it and are the sources told the engine changed. Generic over the backend, so the
+/// order is tested without a model.
+fn move_to_processor<B>(
+    backend: &mut B,
+    error: &anyhow::Error,
+    engine: &Mutex<Engine>,
+    engine_changed: &AtomicBool,
+    end_helper: impl FnOnce(&mut B),
+    load: impl FnOnce() -> Result<B>,
+) -> Result<()> {
+    lock(engine).gpu_failure = Some(failure_text(error));
+    end_helper(backend);
+    *backend = load()?;
+    {
+        let mut engine = lock(engine);
+        engine.backend = "cpu";
+        engine.device = None;
+    }
+    engine_changed.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+unsafe extern "C" fn abort_requested(data: *mut std::ffi::c_void) -> bool {
+    // SAFETY: installed only above, with a live CancellationToken for the full() duration.
+    unsafe { &*data.cast::<CancellationToken>() }.is_cancelled()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    /// A backend as the move sees it, without a model.
+    #[derive(Debug, PartialEq)]
+    enum Fake {
+        Helper { ended: bool },
+        Processor,
+    }
+
+    fn on_vulkan() -> Engine {
+        Engine {
+            backend: "vulkan",
+            device: Some("Test GPU".into()),
+            gpu_failure: None,
+        }
+    }
+
+    /// A second source starting on a model the first is decoding with reported its engine only
+    /// once that window was done, up to minutes later, on an async worker.
+    #[test]
+    fn the_engine_is_known_while_a_window_is_being_decoded() {
+        let model = LoadedModel::dummy(ModelId::Tiny, None);
+        let decoding = lock(&model.inference);
+        let (answer, answered) = std::sync::mpsc::channel();
+        let asking = model.clone();
+        std::thread::spawn(move || answer.send(asking.engine()));
+        let engine = answered.recv_timeout(Duration::from_secs(10));
+        drop(decoding);
+        assert_eq!(engine.map(|engine| engine.backend), Ok("cpu"));
+    }
+
+    #[test]
+    fn a_window_the_helper_decodes_stays_on_it_and_a_discard_moves_nothing() {
+        let abort = CancellationToken::new();
+        assert!(matches!(
+            judge(Ok::<_, anyhow::Error>(7), &abort),
+            HelperVerdict::Decoded(7)
+        ));
+        assert!(matches!(
+            judge::<()>(Err(anyhow::anyhow!("stopped answering")), &abort),
+            HelperVerdict::FallBack(_)
+        ));
+        abort.cancel();
+        // A helper ended by Discard has not failed: no move, no failure shown.
+        assert!(matches!(
+            judge::<()>(Err(anyhow::anyhow!("Discarded")), &abort),
+            HelperVerdict::Discarded
+        ));
+    }
+
+    /// The mid-session move: the failure is recorded, the helper ended before the processor
+    /// loads its own copy of the model, the backend replaced, and the engine change flagged
+    /// for the sources to report.
+    #[test]
+    fn a_failed_helper_is_ended_then_replaced_by_the_processor() {
+        let engine = Mutex::new(on_vulkan());
+        let engine_changed = AtomicBool::new(false);
+        let steps = RefCell::new(Vec::new());
+        let mut backend = Fake::Helper { ended: false };
+        let error = anyhow::anyhow!("The graphics processor helper stopped answering")
+            .context("ggml_vulkan: error ErrorDeviceLost");
+        move_to_processor(
+            &mut backend,
+            &error,
+            &engine,
+            &engine_changed,
+            |backend| {
+                assert!(
+                    lock(&engine).gpu_failure.is_some(),
+                    "recorded before anything else"
+                );
+                assert_eq!(*backend, Fake::Helper { ended: false });
+                *backend = Fake::Helper { ended: true };
+                steps.borrow_mut().push("end helper");
+            },
+            || {
+                assert!(!engine_changed.load(Ordering::Relaxed));
+                steps.borrow_mut().push("load processor");
+                Ok(Fake::Processor)
+            },
+        )
+        .unwrap();
+        assert_eq!(*steps.borrow(), ["end helper", "load processor"]);
+        assert_eq!(backend, Fake::Processor);
+        assert!(engine_changed.load(Ordering::Relaxed));
+        assert_eq!(
+            *lock(&engine),
+            Engine {
+                backend: "cpu",
+                device: None,
+                gpu_failure: Some(
+                    "ggml_vulkan: error ErrorDeviceLost: The graphics processor helper stopped \
+                     answering"
+                        .into()
+                ),
+            }
+        );
+    }
+
+    /// When the processor cannot load the model either, the session's error is that load's,
+    /// the helper's failure is still recorded, and no engine change is announced.
+    #[test]
+    fn a_processor_that_cannot_load_leaves_the_failure_recorded_and_no_change_announced() {
+        let engine = Mutex::new(on_vulkan());
+        let engine_changed = AtomicBool::new(false);
+        let mut backend = Fake::Helper { ended: false };
+        let error = move_to_processor(
+            &mut backend,
+            &anyhow::anyhow!("helper died"),
+            &engine,
+            &engine_changed,
+            |backend| *backend = Fake::Helper { ended: true },
+            || Err(anyhow::anyhow!("Could not load Whisper model")),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Could not load Whisper model");
+        assert_eq!(backend, Fake::Helper { ended: true });
+        assert!(!engine_changed.load(Ordering::Relaxed));
+        assert_eq!(lock(&engine).gpu_failure.as_deref(), Some("helper died"));
+    }
+
+    #[test]
+    fn a_long_failure_is_cut_to_its_first_characters() {
+        let error = anyhow::anyhow!("é".repeat(MAX_FAILURE_CHARS * 2));
+        assert_eq!(failure_text(&error).chars().count(), MAX_FAILURE_CHARS);
+    }
+
+    fn dummy_model(
+        id: ModelId,
+        graphics: bool,
+        stamp: Stamp,
+        lease: Option<ModelLease>,
+        gpu_failure: Option<String>,
+    ) -> Arc<LoadedModel> {
+        Arc::new(LoadedModel {
+            id,
+            graphics,
+            stamp,
+            engine: Mutex::new(Backend::Dummy.engine(gpu_failure)),
+            inference: Mutex::new(Backend::Dummy),
+            vad: None,
+            lease: Mutex::new(lease),
+            engine_changed: AtomicBool::new(false),
+        })
+    }
+
+    #[test]
+    fn model_cache_reuses_matching_model_and_releases_lease_while_parked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(ModelId::Base.file());
+        std::fs::write(&path, b"dummy").unwrap();
+        let manager = ModelManager::default();
+        let lease = manager.lease(dir.path(), ModelId::Base).unwrap();
+        let stamp = lease.stamp().unwrap();
+        assert!(
+            manager
+                .list(dir.path())
+                .iter()
+                .any(|m| m.id == ModelId::Base && m.in_use)
+        );
+
+        let cache = ModelCache::default();
+        let model = dummy_model(ModelId::Base, true, stamp, Some(lease), None);
+        cache.park(model);
+        // Parking releases the file lease so Settings does not report it as in use.
+        assert!(manager.list(dir.path()).iter().all(|m| !m.in_use));
+
+        // Wrong model or graphics setting misses and clears the older parked entry.
+        assert!(cache.take_matching(ModelId::Small, true, stamp).is_none());
+        assert!(lock(&cache.0.slot).is_none());
+
+        // Matching id, graphics and stamp hits.
+        let lease2 = manager.lease(dir.path(), ModelId::Base).unwrap();
+        let model2 = dummy_model(ModelId::Base, true, stamp, Some(lease2), None);
+        cache.park(model2);
+        let reused = cache.take_matching(ModelId::Base, true, stamp).unwrap();
+        let lease3 = manager.lease(dir.path(), ModelId::Base).unwrap();
+        reused.attach_lease(lease3);
+        assert!(
+            manager
+                .list(dir.path())
+                .iter()
+                .any(|m| m.id == ModelId::Base && m.in_use)
+        );
+    }
+
+    /// #373: removing a model as a session ends. Whatever the order, a copy that is parked is
+    /// evicted before the file goes, and none can be parked or leased after.
+    #[test]
+    fn removing_a_model_evicts_a_copy_parked_just_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(ModelId::Tiny.file());
+        std::fs::write(&path, b"dummy").unwrap();
+        let manager = ModelManager::default();
+        let lease = manager.lease(dir.path(), ModelId::Tiny).unwrap();
+        let cache = ModelCache::default();
+        let model = LoadedModel::dummy(ModelId::Tiny, Some(lease));
+
+        // Still the session's: refused before anything is evicted or deleted.
+        let refused = manager.remove(dir.path(), ModelId::Tiny, || panic!("evicted in use"));
+        assert!(refused.is_err());
+        assert!(path.is_file());
+
+        cache.park(model);
+        manager
+            .remove(dir.path(), ModelId::Tiny, || {
+                assert!(path.is_file(), "evicted before the file goes");
+                assert!(manager.lease(dir.path(), ModelId::Tiny).is_err());
+                cache.evict(ModelId::Tiny);
+            })
+            .unwrap();
+        assert!(lock(&cache.0.slot).is_none());
+        assert!(!path.exists());
+        // The removal is over: a new download may start.
+        std::fs::write(&path, b"dummy").unwrap();
+        assert!(manager.lease(dir.path(), ModelId::Tiny).is_ok());
+    }
+
+    #[test]
+    fn model_cache_evicts_clears_and_unloads_after_idle_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(ModelId::Tiny.file()), b"dummy").unwrap();
+        let manager = ModelManager::default();
+        let lease = manager.lease(dir.path(), ModelId::Tiny).unwrap();
+        let stamp = lease.stamp().unwrap();
+
+        let cache = ModelCache::default();
+        // A model whose GPU failed is never parked.
+        let failed = dummy_model(
+            ModelId::Tiny,
+            true,
+            stamp,
+            None,
+            Some("vulkan failed".into()),
+        );
+        cache.park(failed);
+        assert!(lock(&cache.0.slot).is_none());
+
+        // Healthy model expires once IDLE_UNLOAD has elapsed.
+        let healthy = dummy_model(ModelId::Tiny, false, stamp, Some(lease), None);
+        cache.park(healthy);
+        let parked_at = lock(&cache.0.slot).as_ref().unwrap().parked_at;
+        cache.sweep_at(parked_at + IDLE_UNLOAD - Duration::from_secs(1));
+        assert!(lock(&cache.0.slot).is_some());
+        cache.sweep_at(parked_at + IDLE_UNLOAD);
+        assert!(lock(&cache.0.slot).is_none());
+
+        // Evict drops only the matching model; clear drops any.
+        cache.park(dummy_model(ModelId::Tiny, false, stamp, None, None));
+        cache.evict(ModelId::Small);
+        assert!(lock(&cache.0.slot).is_some());
+        cache.evict(ModelId::Tiny);
+        assert!(lock(&cache.0.slot).is_none());
+
+        cache.park(dummy_model(ModelId::Tiny, false, stamp, None, None));
+        cache.clear();
+        assert!(lock(&cache.0.slot).is_none());
+    }
+}

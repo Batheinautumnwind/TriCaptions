@@ -1,0 +1,67 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "TriCaptions",
+  "version": "2.6.0",
+  "identifier": "io.github.batheinautumnwind.tricaptions",
+  "build": {
+    "frontendDist": "../build",
+    "devUrl": "http://localhost:5173",
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "security": {
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'"
+    },
+    "windows": [
+      {
+        "label": "operator",
+        "title": "三语字幕 · 国内版",
+        "url": "/",
+        "width": 1200,
+        "height": 820,
+        "minWidth": 980,
+        "minHeight": 660,
+        "resizable": true,
+        "center": true
+      },
+      {
+        "label": "overlay",
+        "title": "字幕浮窗",
+        "url": "/overlay",
+        "width": 1280,
+        "height": 328,
+        "transparent": true,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "shadow": false,
+        "skipTaskbar": true,
+        "resizable": true,
+        "maximizable": false,
+        "focus": false,
+        "center": true
+      }
+    ]
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "publisher": "TriCaptions",
+    "copyright": "Upstream © 2026 Frédérick Madore (MIT). Changes © 2026 Batheinautumnwind (MITNC-1.0).",
+    "resources": {
+      "resources/fixtures/*": "fixtures/",
+      "resources/licenses/*": "licenses/",
+      "resources/models/*": "models/"
+    },
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "category": "Productivity",
+    "shortDescription": "三语字幕 · 国内版",
+    "longDescription": "基于 Live Translation 开源项目的TriCaptions，支持阿里云百炼北京地域与中英日同屏。"
+  }
+}

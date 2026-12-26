@@ -1,0 +1,251 @@
+# Live Translation on Linux
+
+This page records what the Linux port does, why, how to build and try it, and what is still to
+check on a real desktop. It follows the [macOS port](macos.md), whose per-feature layout it uses:
+one public function behind `#[cfg(target_os = "linux")]`, beside the Windows and macOS ones.
+
+## Status (7 December 2026)
+
+**Published with each release.** `release.yml` calls `linux.yml` for every tag and
+attaches its `.deb`, `.rpm` and AppImage (x64) to the GitHub release, and those copies can show
+the optional new-version notice, as the Windows installer and the Mac disk image do
+([Installing](#installing)). Before this work the Rust core already compiled, linted and passed its
+tests on Linux in CI (the `ubuntu-24.04` lane), but every feature that touches the system was a
+stub. Those stubs are now filled in, X11 first. System audio capture has been tested
+against a PulseAudio server with virtual outputs, and the release build was bundled and started
+under Xvfb: the window renders, and the microphone list leaves the outputs' monitors out.
+On 7 December the `.deb` was installed and run through the [first run checklist](#first-run-checklist)
+on an Ubuntu 24.04 GNOME desktop (X11) in a Hyper-V virtual machine: no graphics processor and
+no sound card, so audio came from virtual devices and spoken text from `espeak-ng`. What that
+run found is under [the run on 7 December](#run-on-7-december-2026). *Tested* below means a check in a container or that virtual machine, not a meeting.
+
+| Area | Linux implementation | State |
+| --- | --- | --- |
+| Microphone | cpal's PulseAudio host (PipeWire through pipewire-pulse); ALSA when no server | lists and opens through the server; capture to test on hardware |
+| System audio | the chosen output's `.monitor` source, through the same host (`audio/loopback/linux_impl.rs`) | tested on PulseAudio 16 with null sinks |
+| Application capture | not offered (`applications::list` says unsupported) | to do: a PipeWire node per application |
+| Device changes | a worker lists devices every 2 s and compares (`audio/devices.rs`) | tested in the VM: a new output listed within seconds; an unplugged captured output ends the session with its sentence |
+| Caption overlay | Tauri's always-on-top and click-through; created unfocusable and no focus while click-through (GTK `accept-focus`); WebKit's compositing off | tested on GNOME X11 and under IceWM in the VM; Wayland to test |
+| Transcript export | the XDG desktop portal's file chooser (rfd); atomic write | tested in the VM (single export) |
+| External links | `xdg-open` | tested from the `.deb`; the AppImage to test |
+| API keys | the Secret Service (GNOME Keyring or KWallet), keyring's zbus backend | to test |
+| Local Whisper | Vulkan helper beside the app, as on Windows, with the CPU as fallback | helper's Linux release build tested on Mesa's software renderer; a real graphics processor to test |
+| Global shortcuts | Tauri's global-shortcut plugin (X11 only) | tested on GNOME X11 in the VM; not on Wayland |
+| Interface | wording for any desktop in EN/FR/DE (`i18n/linux.ts`); Ctrl shortcuts as on Windows | unit-tested |
+| Packaging | `.deb`, `.rpm` and AppImage (`tauri.linux.conf.json`); `linux.yml` builds them | built in CI; the `.deb` installed with `apt` on Ubuntu 24.04 |
+
+## Decisions
+
+- **System audio from the output's monitor, through PulseAudio's protocol.** Every PulseAudio
+  output (sink) has a monitor source carrying everything played to it, named `<output>.monitor`,
+  and PipeWire's PulseAudio server (pipewire-pulse, the default on current Ubuntu, Fedora and
+  Debian) gives the same. cpal 0.18's `pulseaudio` feature is a client written in Rust, so the
+  app links no `libpulse`; with it, cpal's default host on Linux is PulseAudio when a server
+  answers and ALSA otherwise. The output list is the server's outputs; capture opens the chosen
+  output's monitor as an input and never follows a later default, as on macOS; Windows has
+  followed one since 2.3.0 ([#386](https://github.com/fmadore/Live-translation/issues/386)). A
+  sound server that restarts is recovered from, on the same output; an output that stays away
+  for about six seconds ends the source with the error that names a disconnected output.
+  Monitors are left out of the microphone list (`audio::hidden_input`).
+- **20 ms fragments.** Left to its default, a PulseAudio record stream delivers the server's
+  whole buffer at a time, about two seconds, so speech reached the provider late and in bursts.
+  Capture asks for 20 ms fragments on that host (`capture::pulse_fragment`), for the microphone
+  too. The stream can still take up to a second or two to start, while cpal waits for the server
+  to report it started; that was seen with null sinks and is to be measured on hardware.
+- **No application capture yet.** PipeWire can record one application's stream node, but cpal
+  does not reach it and the PulseAudio protocol has no equivalent of a monitor per client.
+  It needs a native PipeWire client
+  ([#392](https://github.com/fmadore/Live-translation/issues/392)). Until then the interface says it is not available, and
+  `applications::validate` refuses it before a session starts.
+- **Devices are polled, not watched.** cpal's PulseAudio host does not pass the server's
+  subscription events on, so a worker lists the devices every two seconds over one connection
+  and, when an id, a name or a default has changed, does what the Windows and macOS watchers do:
+  it bumps the presence counter and tells the interface. The connection dies with the server, so
+  the worker opens another when the server restarts, or starts after the app.
+- **Dialogs through the desktop portal.** rfd's default Linux backend asks the XDG desktop
+  portal over D-Bus, which works from any thread and leaves GTK's main loop, which Tauri runs,
+  alone. GNOME, KDE Plasma and most other desktops ship a portal; a bare window manager may
+  need `xdg-desktop-portal-gtk`.
+- **X11 first.** The overlay relies on staying on top, letting clicks through and not taking
+  focus. An X11 window manager honours all three. Wayland gives an application no say over
+  stacking: GNOME ignores always-on-top, and global shortcuts need the GlobalShortcuts portal,
+  which Tauri's plugin does not use. Until the overlay is tried there, run the app under XWayland
+  (`GDK_BACKEND=x11`) on a Wayland session. A layer-shell overlay (KDE, wlroots compositors) and
+  shortcuts through the portal are the planned next step
+  ([#314](https://github.com/fmadore/Live-translation/issues/314)); GNOME has no such protocol.
+- **The overlay is created unfocusable.** `tauri.linux.conf.json` gives it `focusable: false`
+  (GTK's `accept-focus`). With `focus: false` alone, tao turned `accept-focus` back on at the
+  window's first draw, after the setup had turned it off, so the idle overlay stayed focusable,
+  and the AppImage catalog's test (IceWM 2.9 under Xvfb, Ubuntu 22.04) found it, not the
+  operator window, active at launch. Move mode makes it focusable while it is dragged, as before.
+  A platform configuration replaces the whole window list, so that file repeats both windows;
+  `src/lib/windowConfig.test.ts` keeps them the same as `tauri.conf.json`.
+- **The overlay's transparency needs a compositor.** GNOME and KDE Plasma always composite; a
+  bare X11 window manager without one (or Xvfb) draws the overlay's background black.
+- **The tray needs AppIndicator.** Tauri's tray on Linux loads `libayatana-appindicator3` at
+  run time, and the app stops at launch without it, so the `.deb` (Tauri adds it there) and the
+  `.rpm` (`tauri.linux.conf.json`) depend on it. GNOME shows the icon only with the
+  AppIndicator extension (Ubuntu ships it); the window and the overlay work without it.
+- **Whisper on the graphics processor through the Windows helper.** The Vulkan helper
+  (`whisper-vulkan`) builds on Linux with the distribution's Vulkan headers and `glslc` (Ubuntu
+  23.04 and later package it; the test build, on 22.04, takes LunarG's Linux SDK through the
+  same `vulkan-sdk` action as Windows), and the
+  packages install it beside the app, in `/usr/bin`, where `helper::helper_path` already looks on
+  every system but macOS. The packages only recommend the Vulkan loader (`libvulkan1`,
+  `vulkan-loader`): without it the helper cannot start and Whisper runs on the processor, as on
+  a Windows PC without one. The device rules are the same; Mesa's names (`AMD Radeon RX 6600
+  (RADV NAVI23)`) rank as Windows' do, and its software renderer, llvmpipe, is never chosen.
+  The helper ends when its input closes, so with the app. Linux has no job object for one stuck
+  in a hung driver call, so the helper also asks for `PR_SET_PDEATHSIG`. That signal fires when
+  the thread that started the helper ends, not the app, so every helper is started by one thread
+  that lives as long as the app (`linux_spawner` in `whisper/helper.rs`).
+- **PulseAudio's disconnect line is not logged.** The PulseAudio client logs every connection
+  it closes as an error, and cpal opens one for each device list, so the presence checks would
+  print it every few seconds of a session. The default log filter leaves that target out; a
+  server that really goes away is reported by the capture.
+
+- **WebKit's accelerated compositing is off.** With it on, the overlay drew its captions in
+  colour but with an alpha of zero on every pixel, so the transparent window showed nothing
+  during a session; move mode, drawn without a composited layer, was visible. Seen with
+  WebKitGTK 2.52 on GNOME X11 without a graphics processor; whether a real one avoids it is
+  not known. WebKit reads `WEBKIT_DISABLE_COMPOSITING_MODE` as the process starts, so setting
+  it from `run` came too late: unless the user has set it, the app starts itself again once
+  with `WEBKIT_DISABLE_COMPOSITING_MODE=1` (`exec`, same process id and arguments), before any
+  window exists. `xdg-open` is started without it. The operator window has nothing that needs
+  the GPU.
+- **The operator window fits the display at launch.** It opens at 1200×820 with a 980×660
+  minimum. On a work area smaller than that (Ubuntu's dock leaves 958 px of a 1024×768 screen,
+  a 1366×768 laptop about 740 px of height), the title bar and controls were off screen and
+  the window manager could not bring them back while the minimum was larger. `window_fit`
+  shrinks it, and its minimum when need be, to the work area and centres it there; a window
+  that fits is left where the system put it. At launch on Linux the window has not been laid
+  out, so the size comes from `tauri.conf.json` and room is kept for a title bar not yet
+  drawn; one line in the log gives the sizes it found. On every system, as a small Windows laptop has the
+  same problem.
+
+## Installing
+
+Each [GitHub release](https://github.com/fmadore/Live-translation/releases/latest) from 1.18.2
+has three Linux packages for x64 computers (1.18.1 has none: it was tagged before the release
+workflow built them). Between releases, the
+[Linux test build](https://github.com/fmadore/Live-translation/actions/workflows/linux.yml) has
+the packages of each commit on `main` (a workflow artifact, downloaded while signed in to
+GitHub).
+
+- **`.deb`** for Debian, Ubuntu and their derivatives:
+  `sudo apt install ./Live.Translation_<version>_amd64.deb`, which also installs AppIndicator
+  for the tray.
+- **`.rpm`** for Fedora and openSUSE: `sudo dnf install ./Live.Translation_<version>_x86_64.rpm`.
+- **AppImage** for any distribution with glibc 2.35 or later (Ubuntu 22.04 and later): make it
+  executable (`chmod +x`) and run it.
+
+No package manager updates them. From the second launch the app asks whether to check GitHub
+once a day for a newer release, and if one is out says so on the start screen with a link to
+its release page; nothing is downloaded or installed ([privacy](privacy.md)). A Flatpak is never
+asked (the app finds `/.flatpak-info`), since the remote it came from would update it.
+
+## Building
+
+Install the Tauri prerequisites, as CI does on Ubuntu 24.04:
+
+```sh
+sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libasound2-dev libsoup-3.0-dev \
+  libjavascriptcoregtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev pkg-config cmake \
+  clang libclang-dev libvulkan-dev glslc
+npm ci
+npm run tauri dev
+```
+
+`npx tauri build` merges `src-tauri/tauri.linux.conf.json` and writes `.deb`, `.rpm` and
+AppImage bundles under `src-tauri/target/release/bundle/`. With the Whisper and Cohere helpers:
+
+```sh
+node scripts/build-whisper-vulkan.mjs x86_64-unknown-linux-gnu
+node scripts/build-transcribe-helper.mjs x86_64-unknown-linux-gnu
+npx tauri build --config src-tauri/tauri.vulkan.conf.json
+```
+
+The [Cohere helper](local-whisper.md#cohere-transcribe) (`transcribe-helper`) needs nothing but
+CMake and a C++ compiler, and the packages install it in `/usr/bin` beside the app.
+
+The
+[Linux test build workflow](https://github.com/fmadore/Live-translation/blob/main/.github/workflows/linux.yml)
+builds them on Ubuntu 22.04, so the AppImage runs on that release's glibc and later ones, starts
+the app under a virtual X server, and uploads the packages as a workflow artifact.
+
+The system-audio path has two tests that need a sound server and are ignored by default. With
+something playing to the default output:
+
+```sh
+cargo test --manifest-path src-tauri/Cargo.toml --all-features -- --ignored live_sound_server
+```
+
+## First run checklist
+
+To try on a real desktop, ideally Ubuntu 24.04 (GNOME, PipeWire) under both X11 and Wayland, and
+one KDE Plasma system:
+
+1. Install the `.deb` (or run the AppImage) and launch it from the application menu. The tray
+   icon appears (on GNOME, with the AppIndicator extension).
+2. Microphone: the list shows the desktop's names for the inputs and no `Monitor of …` entry;
+   Test audio moves the meter within a fraction of a second of speaking.
+3. System audio: the output list matches the Sound settings; play a video and run Test audio,
+   then a session. Change the default output while it runs: capture stays on the chosen one.
+   Unplug a USB or Bluetooth output being captured: the session reports the output disconnected.
+4. Plug a headset in while the window is open: the lists update within a few seconds.
+5. Save a key, quit, relaunch: the key is still there (Secret Service), and Remove deletes it.
+6. Overlay on X11: stays above a full-screen browser and a presentation, lets clicks through,
+   does not take the keyboard; move mode drags and resizes it. Then the same under Wayland, and
+   under Wayland with `GDK_BACKEND=x11`.
+7. Export a transcript and save several from History: the portal's dialogs open, and the files
+   are written.
+8. The support link and the Zoom guide open in the default browser, from the `.deb` and from
+   the AppImage (whose environment can leak into the browser it starts).
+9. Local Whisper: download Base and caption a minute of speech. The setup names the graphics
+   processor the latest session used; switch it off and the same minute runs on the processor.
+10. The global Pause and overlay keys under X11.
+
+## Run on 7 December 2026
+
+The `.deb` from `linux.yml` (1.18.1, `6b1b297`), installed with `apt` on Ubuntu 24.04 with
+GNOME on X11, in a Hyper-V virtual machine at 1024×768: no graphics processor, no sound card.
+Outputs were PulseAudio null sinks on PipeWire 1.0.5, the microphone a remapped null sink, and
+the speech an `espeak-ng` recording played into them.
+
+| Item | Result |
+| --- | --- |
+| 1. Install and launch | passed: `apt` resolved every dependency; launched from the app grid; tray icon in the top bar (Ubuntu's AppIndicator extension) |
+| 2. Microphone | passed: the desktop's names, no monitor; Test audio shows sound at once |
+| 3. System audio | passed: captures the chosen output's monitor; stays on it when the default changes; removing it ends the session with *The output being captioned was disconnected…* (below the transcript on a small screen) |
+| 4. Plugging in | passed: a new output listed within seconds, without Refresh |
+| 5. Keys | not run: the test account has no login keyring and no key was typed |
+| 6. Overlay on X11 | passed after the compositing fix above: above a full-screen window, clicks pass through, never takes the keyboard; move mode drags and resizes from the window edge. Wayland not run |
+| 7. Export | passed for one transcript: the portal's dialog, file written; saving from History not run |
+| 8. Links | passed from the `.deb` once the system had a default browser; the AppImage not run |
+| 9. Local Whisper | passed on the processor (Base, about 25 s behind on four virtual cores); a graphics processor not available |
+| 10. Global keys | passed: Ctrl+Alt+Shift+P paused and Ctrl+Alt+Shift+O hid and showed the overlay from a full-screen terminal |
+
+Both fixes under [Decisions](#decisions) were then checked with a build of this branch,
+started with nothing set by hand: the overlay showed its captions during a
+session, and the operator window opened at 958×688 beside the dock with its title bar and
+controls on the screen.
+
+Also seen on that first run: whisper.cpp wrote its progress to standard error, which a desktop
+session sends to the user's journal, several lines a second while captioning. Both the in-process
+Whisper/VAD path now calls `whisper_rs::install_logging_hooks()`, routing its messages through
+`tracing` (silenced below `warn` by default; opt in with `RUST_LOG=whisper_rs=debug`).
+`transcribe-helper` is silenced, and `whisper-vulkan` writes only warnings and errors, which the
+app reads to say why the graphics processor failed.
+
+## Still to do
+
+- The checklist items not run above: the keys, Wayland, the AppImage, History export, and a
+  real graphics processor and microphone.
+- Application capture through PipeWire.
+- The overlay and global shortcuts under Wayland
+  ([#314](https://github.com/fmadore/Live-translation/issues/314)).
+- A channel that updates the app itself: Flathub
+  ([#315](https://github.com/fmadore/Live-translation/issues/315)) is closed to it for now, as
+  its policy refuses AI-written manifests; a self-hosted Flatpak repository or an APT/RPM
+  repository would do it. Until then the release packages and the new-version notice stand in.
+- An ARM64 build.

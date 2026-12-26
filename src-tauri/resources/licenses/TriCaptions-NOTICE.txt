@@ -1,0 +1,7 @@
+# Attribution and licensing scope
+
+TriCaptions is an independent derivative of [Live Translation & Subtitles v2.6.0](https://github.com/fmadore/Live-translation/tree/v2.6.0), © 2026 Frédérick Madore. The upstream application, original fixtures, documentation and pre-existing portions of modified files remain under [their original MIT terms](LICENSE.upstream). The upstream project is not responsible for this derivative.
+
+Original contributions by Batheinautumnwind in this repository, including the Beijing integration, bilingual routing, Chinese localization, fork-specific tests, instructions and original presentation materials, are subject to the [MIT + NO CLAUDE license, MITNC-1.0](LICENSE). For mixed files this applies only to the original changes. Compare against the [upstream release](https://github.com/fmadore/Live-translation/releases/tag/v2.6.0) to identify pre-existing material. No exclusive rights are claimed over AI-generated elements. Third-party libraries, models, fonts and bundled resources retain their own terms. See [resource notices](src-tauri/resources/licenses).
+
+The [MITNC-1.0 template](https://github.com/the-shop/mitnc/blob/main/versions/MITNC-1.0/LICENSE) comes from The Shop. Its exclusion concerns Anthropic and related parties as defined in Section 2. Independent use is addressed in Section 2(c). This is a source-available derivative. The restriction does not change the upstream MIT grant.

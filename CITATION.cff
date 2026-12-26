@@ -1,0 +1,17 @@
+cff-version: 1.2.0
+message: "Please cite this derivative and credit Frédérick Madore for Live Translation & Subtitles v2.6.0."
+title: "TriCaptions: Chinese, English and Japanese subtitles for presentations"
+type: software
+version: 2.6.0
+authors:
+  - name: "Batheinautumnwind"
+repository-code: "https://github.com/Batheinautumnwind/TriCaptions"
+license-url: "https://github.com/Batheinautumnwind/TriCaptions/blob/main/NOTICE.md"
+references:
+  - type: software
+    title: "Live Translation & Subtitles"
+    version: "2.6.0"
+    authors:
+      - family-names: "Madore"
+        given-names: "Frédérick"
+    repository-code: "https://github.com/fmadore/Live-translation"

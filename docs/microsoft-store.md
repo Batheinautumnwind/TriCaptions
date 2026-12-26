@@ -1,0 +1,157 @@
+# Microsoft Store submission
+
+**Current Store release: 2.4.0 / MSIX 2.4.0.0**, read from the public Store page on 22 December
+2026; it was submitted on 21 December 2026 ([its handoff](store-updates.md#release-240-handoff)).
+The English, French and German listings are live. The page gives English as the only supported
+language, because the package's manifest declares `en-us` alone.
+
+**Next submission: 2.6.0 / MSIX 2.6.0.0**, prepared on 22 December 2026
+([handoff](store-updates.md#release-260-handoff), [listing copy](store-listing.md),
+[Partner Center walkthrough](partner-center-walkthrough.md)). 2.5.0, tagged on 21 December 2026,
+changed little on Windows and is not known to have been submitted. What each earlier version was and
+when it went live is in the [release history](store-updates.md#release-history) and the handoffs
+above it.
+
+Two choices made for earlier versions still shape every submission:
+
+- **The support link** (1.11.0): an optional Buy Me a Coffee link that unlocks nothing. Its Product
+  declaration stays ticked and the certification notes explain it
+  ([walkthrough](partner-center-walkthrough.md#product-declarations-the-support-link)).
+- **Captions in Zoom** (1.12.0): the first feature that can send caption text to a third party the
+  user names, so the privacy policy has a Zoom section, the certification notes a paragraph, and
+  each description a trademark line.
+
+## Product and certification approach
+
+Whisper gives real local speech recognition without an account or API key: the user downloads
+a verified multilingual model once, then captions microphone or system audio offline, in the
+spoken language or translated into English. Processor or graphics-processor speed, model choice
+and language affect latency and accuracy. Optional cloud translation and subtitles
+need the user's provider account, key and network connection, with possible usage charges.
+Every localized description discloses these dependencies at the start.
+
+New installations open on **Whisper**, with Base and automatic language detection selected.
+The user chooses Download model and then Start; no download or capture starts automatically.
+Existing saved setups are preserved on upgrade. The English/French scripted demo remains a
+setup-free way to check the overlay and export flow, and must always be labelled as a demo,
+never as speech recognition.
+
+1.0.3 failed certification because Start Subtitles did not work on the review device. 1.0.5
+removed Windows AI Speech/ML and the Windows speech recognizer, and introduced the demo. Whisper
+(1.6.0) is a different implementation, so those failures do not describe it.
+
+Since 1.7.0, Whisper is built for AVX2 on x64 and for dot-product instructions on ARM64, and
+checks the processor before any of its code runs. On an x64 processor without AVX2, such as
+some budget Celeron and Pentium Silver PCs, Whisper is listed as unavailable with the reason, and
+a selected Whisper, including the first-launch default, becomes the built-in demo. A clean
+install on a reviewer's PC therefore always opens on something that starts. The listing
+requirements and certification notes say so; see
+[processor requirements](local-whisper.md#processor-requirements).
+
+Review the current [Microsoft Store policies](https://learn.microsoft.com/en-us/windows/apps/publish/store-policies)
+when submitting: metadata must describe dependencies and costs accurately, advertised features
+must work on supported devices, and reviewers need a usable test path. The certification notes
+provide Whisper setup and the demo fallback. Resolve the access needed to test cloud features
+before submission; a passing local check does not imply certification.
+
+## Store identity (assigned)
+
+| Manifest element | Value |
+| --- | --- |
+| `Package/Identity/Name` | `49346FMadore.LiveTranslationSubtitles` |
+| `Package/Identity/Publisher` | `CN=5D0ECC96-3998-452E-B7E9-29BE9B576F86` |
+| `Package/Properties/PublisherDisplayName` | `FMadore` |
+
+| Store value | Value |
+| --- | --- |
+| Package Family Name | `49346FMadore.LiveTranslationSubtitles_6yxybgjxsxtpc` |
+| Product ID | `9PFB8LR3RR9X` |
+| Store URL | <https://apps.microsoft.com/detail/9PFB8LR3RR9X> |
+
+## Acceptance checklist
+
+- [ ] Manifests and lockfiles agree on 2.6.0; both MSIX manifests and the combined bundle
+  report 2.6.0.0 and the assigned identity, and both packages carry the wave-to-words icon
+  assets introduced in 1.6.1.
+- [ ] The taskbar, Start and Alt+Tab show the installed app's icon without a plate, with the
+  taskbar in the dark and the light theme; each package carries `resources.pri` and the
+  [icon variants](packaging-msix.md#icon-variants-and-resourcespri).
+- [ ] Both signed native packages are installed and exercised on their target hardware.
+- [ ] Clean-install Whisper model download, verification, cancellation/removal and offline
+  restart work without API keys. Test English and French; record non-Latin language checks.
+- [ ] First launch selects Whisper / Base / automatic detection without starting a download
+  or audio capture. An upgrade preserves an existing cloud or scripted-demo selection. On an
+  x64 PC without AVX2, if one is available, Whisper is listed as unavailable and the demo is
+  selected.
+- [ ] Whisper translation into English with Small works offline on x64 and ARM64; any caption
+  language but English is refused, and Large v3 Turbo is not offered for translation.
+- [ ] From 1.13.0: the package carries `whisper-vulkan.exe` beside the app and
+  `models/ggml-silero-v5.1.2.bin`; on a PC with a usable graphics processor the log names it
+  (`Whisper model loaded device=vulkan: …`), with *Use the graphics processor* off it says
+  `cpu`, and on a Snapdragon it stays on the processor. A quiet room produces no invented
+  captions; Large v3 Turbo downloads and transcribes.
+- [ ] From 1.13.0: the first session or rehearsal with each cloud provider asks before audio is
+  sent, with Cancel in focus, once per provider; Whisper and the demo are never asked about.
+  Names and terms reach Gemini subtitles and Whisper.
+- [ ] From 1.14.0: a free DeepL key (ending in `:fx`) is refused when saved, with its own
+  sentence; with a key from a paid DeepL API plan, a DeepL translation session captions real
+  speech (or the submission goes ahead with DeepL untested and labelled experimental, by the
+  maintainer's decision). With both sources in a 160 px overlay strip, each row shows a line.
+- [ ] From 1.15.0: the Store package shows no new-version question or notice and sends nothing
+  to GitHub (read with a proxy). The system-wide keys, once turned on, pause and show or hide
+  the overlay over full-screen PowerPoint, only while a session runs, and the refusal line
+  appears when another app holds a combination. The spending guard pauses an idle cloud session
+  and warns once; Add marker and Find work on the Transcript tab, with Ctrl+F keeping
+  WebView2's own find bar shut; the overlay notice replaces the captions and clears. With both
+  sources and two caption languages in the default strip, all four rows show a line.
+- [ ] From 2.0.0: the package carries `transcribe-helper.exe`, and Cohere Nano downloads and
+  transcribes offline.
+- [ ] From 2.4.0: Dictate copies plain text on Stop & copy and leaves the overlay, Zoom and the
+  transcript untouched; after a lost microphone, *Stop and retry* carries on the dictation (2.6.0).
+- [ ] From 2.6.0: a disabled Start shows what it waits for; Export opens over the running
+  transcript and saves; two speakers in two caption languages are each named once on the overlay; a
+  Bluetooth headset connected during a session does not end it.
+- [ ] Real microphone, system and application capture work; a failed source preserves captions.
+- [ ] Whisper Pause admits no new audio; the existing backlog can finish. Stop drains; confirmed
+  discard shows the incomplete-transcript notice. Export after completion contains the tail.
+- [ ] Cloud transcription and translation work with suitable credentials, including a
+  non-EN/FR target, two targets, original speech where supplied, and Pause/Resume. Mistral
+  subtitles on Voxtral Realtime 3.1 start with a names-and-terms list, and close lines at the
+  speaker's turn ends rather than mid-sentence.
+- [ ] The Transcript tab shows the whole session during a run; Copy writes each time window as
+  plain text, during a session and after Stop.
+- [ ] Settings › App › Theme: Light, Dark, and System while Windows' app mode is switched;
+  the title bar follows an explicit choice; a light desktop never shows a dark first frame; a
+  contrast theme still takes over. The caption overlay and its move toolbar look the same in
+  every theme.
+- [ ] Alt+F4 while placing the overlay hides it, the toggle and the tray say so, and Show
+  overlay brings it back; an API key with a space or an invisible character is refused when
+  saved.
+- [ ] Overlay move mode under package identity: drag, edge resize, nudge, Snap to bottom and
+  Escape's undo, now that they run through the overlay's own commands.
+- [ ] System audio with local Whisper running keeps up without gaps; System audio and the
+  microphone list no applications until One application is chosen.
+- [ ] The support link in Settings › App and at the foot of the start screen opens
+  `https://buymeacoffee.com/fmadore` in the default browser under package identity, not in a
+  window of the app, and is not shown during a session; the operator window does not scroll as
+  a whole with the names-and-terms list shown.
+- [ ] Partner Center: the Product declaration for purchases outside the Microsoft Store
+  commerce system is ticked, and the certification notes explain the support link (Store
+  Policy 10.8.2).
+- [ ] Scripted demo starts with no hardware, network or credentials, in English and French.
+- [ ] Overlay placement, its restore across launches and mixed-DPI displays, all reading
+  modes, RTL text, filler list, profiles and shortcuts pass the
+  [layout](caption-layout.md#release-verification) and [accessibility](accessibility.md) checks.
+- [ ] Text/Markdown/SRT/VTT export, history, recovery, quit prompts and tray behaviour work under package identity.
+- [ ] Windows App Certification Kit passes on the final packages.
+- [ ] EN/FR/DE copy, final-package screenshots and the public privacy policy match this version.
+
+Record evidence and exceptions in the [release handoff](store-updates.md#release-260-handoff).
+Previous release checks are historical evidence, not sign-off for new binaries.
+
+## Package identity and signing
+
+The Store signs accepted packages. Local testing needs signed inner MSIX packages and a
+trusted matching certificate; signing only the outer bundle is insufficient. Follow
+[MSIX packaging](packaging-msix.md) and use a test account/machine if a Store-signed install
+would conflict. Do not remove an existing Store installation or its data as a build step.
