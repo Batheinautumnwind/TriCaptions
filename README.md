@@ -1,5 +1,9 @@
 # TriCaptions · 中英日三语字幕
 
+**[下载 Mac 安装包 · v2.6.0（DMG）](https://github.com/Batheinautumnwind/TriCaptions/releases/download/v2.6.0/TriCaptions-2.6.0-macOS-arm64.dmg)**　[版本说明和 SHA-256](https://github.com/Batheinautumnwind/TriCaptions/releases/tag/v2.6.0)　[安装指南](docs/domestic.md#mac-install)
+
+适用于 **Apple 芯片（M 系列）和 macOS 15 或更高版本**。打开 DMG，将 TriCaptions 拖到「应用程序」即可，无需编译。此版本仅有本地签名，未经 Apple 公证，首次打开请先阅读[安装指南](docs/domestic.md#mac-install)。使用千问需自备北京地域百炼 API Key。
+
 **讲英语，观众看中文和日语。切回中文，英文译文自动接上，日语继续显示。** 打开原文后，三种语言可以同时出现在幻灯片上。换语言时说完一句，稍停一下，无需切换会议配置。
 
 TriCaptions adds Chinese ↔ English translation and a continuous Japanese caption track to a presentation overlay. It uses Qwen in Beijing and requires an internet connection. Japanese is an output language in this mode.
@@ -26,7 +30,7 @@ TriCaptions adds Chinese ↔ English translation and a continuous Japanese capti
 
 [使用指南与常见问题](docs/domestic.md) · [数据处理说明](docs/privacy.md) · [安全说明](SECURITY.md)
 
-## 在 Apple 芯片 Mac 上构建
+## 从源码构建（可选）
 
 准备 macOS 15 或更高版本、Xcode 命令行工具、CMake、Rustup 和 Node.js 24。Rust 版本由仓库中的 `rust-toolchain.toml` 指定。
 

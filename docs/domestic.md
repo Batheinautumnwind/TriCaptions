@@ -2,6 +2,23 @@
 
 TriCaptions 是 Live Translation & Subtitles v2.6.0 的独立改版。仓库里的英文历史文档、下载链接和商店说明来自原作，涉及国内千问时请以本页为准。
 
+<a id="mac-install"></a>
+
+## 在 Mac 上安装
+
+1. 在苹果菜单的「关于本机」中确认芯片为 Apple M 系列，系统为 macOS 15 或更高版本。本次安装包只支持 arm64。
+2. 从 [TriCaptions 官方发布页](https://github.com/Batheinautumnwind/TriCaptions/releases/tag/v2.6.0) 下载 `TriCaptions-2.6.0-macOS-arm64.dmg`。不需要下载页面底部的 Source code 或安装开发工具。
+3. 在「终端」中运行以下命令，将输出与发布页的 SHA-256 对照。若数值不一致，请勿打开。
+
+   ```sh
+   shasum -a 256 ~/Downloads/TriCaptions-2.6.0-macOS-arm64.dmg
+   ```
+
+4. 打开 DMG，把左侧的 TriCaptions 拖到右侧的「应用程序」，推出磁盘映像后从「应用程序」启动。
+5. 本包使用本地临时签名（ad hoc），无 Apple Developer ID 签名，未经 Apple 公证。若系统提示无法验证开发者，请先核对下载来源和校验值。只有在你信任该版本时，才可在尝试打开后进入「系统设置 → 隐私与安全性」，找到 TriCaptions 并选择「仍要打开」。如果系统提示应用损坏、含有恶意软件，或单位禁止安装，请停止安装。详见 [Apple 的安全说明](https://support.apple.com/zh-cn/102445)。
+
+安装包不含 API Key、个人预设或会议记录。使用千问时需在本机配置自己的密钥。更新版本请访问 [Releases](https://github.com/Batheinautumnwind/TriCaptions/releases)。
+
 ## 第一次打开
 
 1. 在国内阿里云百炼 **华北 2（北京）** [创建专用密钥](https://bailian.console.aliyun.com/cn-beijing/model/settings/api-key)。按需限制到 `qwen3.8-livetranslate-flash-realtime` 与 `qwen-mt-flash` 两个模型，核对可用额度及费用。密钥仅在本机应用的千问输入框保存，不要写入仓库、日志或截图。
